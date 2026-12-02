@@ -3,7 +3,7 @@ import asyncio
 
 import httpx
 
-from esteira import trilha
+from esteira import politica, trilha
 
 BASE = "http://127.0.0.1:8100"
 MAX_TENTATIVAS = 10
@@ -62,3 +62,27 @@ async def criar(pedido_id, sistema, email, recursos):
             raise ValueError(f"sistema desconhecido: {sistema}")
         itens.append(f"{sistema}:{recurso}")
     return itens
+
+
+async def revogar(pedido_id, sistema, email):
+    """Remove da pessoa tudo o que há num sistema, sempre filtrado pelo e-mail dela."""
+    if sistema == "email":
+        await _chamar(pedido_id, "DELETE", f"/email/contas/{email}", ok=(404,))
+    elif sistema in ("github", "chat"):
+        for recurso in politica.universo_revogacao()[sistema]:
+            caminho = {"github": "/github/times/{}/membros/{}", "chat": "/chat/canais/{}/membros/{}"}[sistema]
+            await _chamar(pedido_id, "DELETE", caminho.format(recurso, email), ok=(404,))
+    elif sistema == "nuvem":
+        ids = []
+
+        async def listar(cli):
+            r = await cli.get("/nuvem/papeis", params={"email": email})
+            r.raise_for_status()
+            ids[:] = [a["id"] for a in r.json()["atribuicoes"]]
+            return True  # só leitura: nada a escrever
+
+        await _chamar(pedido_id, "GET", "/nuvem/papeis", pular=listar)
+        for id_ in ids:
+            await _chamar(pedido_id, "DELETE", f"/nuvem/papeis/{id_}", ok=(404,))
+    else:
+        raise ValueError(f"sistema desconhecido: {sistema}")
