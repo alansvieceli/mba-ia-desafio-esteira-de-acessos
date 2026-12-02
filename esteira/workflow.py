@@ -4,9 +4,9 @@ import uuid
 from google.adk.agents.context import Context
 from google.adk.events.event import Event
 from google.adk.events.request_input import RequestInput
-from google.adk.workflow import START, Workflow
+from google.adk.workflow import START, JoinNode, Workflow
 
-from esteira import diretorio, politica, trilha
+from esteira import diretorio, politica, sistemas, trilha
 from esteira.agente import criar_agente
 
 _CAMPOS = ("tipo", "pessoa", "time", "cargo", "nivel")
@@ -91,17 +91,76 @@ async def registrar_resposta(ctx: Context, node_input):
 
 
 async def pronto(node_input):
-    """Ponto de entrega do pedido conferido; a admissão e o desligamento ligam aqui."""
+    """Ponto de entrega dos pedidos que não são admissão (o desligamento liga aqui)."""
     return node_input
+
+
+async def calcular(ctx: Context):
+    """Acessos da política (código), divididos em comuns e sensíveis; e-mail pelo nome."""
+    p = ctx.state["pedido"]
+    if p["tipo"] != "admissao":
+        return Event(route="outro", output=p)
+    comuns, sens = politica.separar_sensiveis(politica.acessos(p["time"], p["nivel"]))
+    return Event(route="admissao", state={"email": politica.email(p["pessoa"]), "comuns": comuns, "sens": sens})
+
+
+def _ramo(sistema):
+    async def criar(ctx: Context):
+        s = ctx.state
+        return await sistemas.criar(ctx.session.id, sistema, s["email"], s["comuns"][sistema])
+
+    criar.__name__ = f"criar_{sistema}"
+    return criar
+
+
+async def aprovacao(ctx: Context):
+    """Sem sensíveis, devolve vazio; com sensíveis, pausa até o gestor responder."""
+    s = ctx.state
+    itens = [f"{sis}:{r}" for sis, rs in s["sens"].items() for r in rs]
+    if not itens:
+        return []
+    gestor = s["pedido"]["gestor"]
+    return RequestInput(
+        message=f"{gestor['nome']} precisa aprovar os acessos sensíveis de {s['pedido']['pessoa']}: " + ", ".join(itens),
+        interrupt_id=f"aprovacao-{uuid.uuid4().hex[:8]}",
+        payload={"tipo": "aprovacao", "gestor": gestor, "acessos": itens},
+    )
+
+
+async def sensiveis(ctx: Context, node_input):
+    """Roda uma vez, depois da resposta do gestor: cria os sensíveis só se aprovado."""
+    if not isinstance(node_input, dict):  # nada a aprovar
+        return []
+    aprovado = node_input.get("aprovado") is True
+    s = ctx.state
+    trilha.registrar(ctx.session.id, "decisao_gestor", {"aprovado": aprovado})
+    if not aprovado:
+        return []
+    itens = []
+    for sis, rs in s["sens"].items():
+        if rs:
+            itens += await sistemas.criar(ctx.session.id, sis, s["email"], rs)
+    return itens
+
+
+async def concluir(ctx: Context, node_input):
+    criados = [i for itens in node_input.values() for i in itens]
+    return {"situacao": "concluido", "criados": criados}
 
 
 def criar_workflow(modelo=None):
     extrair = criar_agente(modelo)
+    ramos = tuple(_ramo(x) for x in ("email", "github", "chat", "nuvem")) + (aprovacao,)
+    juncao = JoinNode(name="juncao")
     return Workflow(
         name="esteira",
         edges=[
             (START, entrada, extrair, conferir),
-            (conferir, {"ok": pronto, "faltou": perguntar_rh, "repetir": extrair}),
+            (conferir, {"ok": calcular, "faltou": perguntar_rh, "repetir": extrair}),
             (perguntar_rh, registrar_resposta, extrair),
+            (calcular, {"outro": pronto, "admissao": ramos}),
+            (aprovacao, sensiveis),
+            ((*ramos[:4], sensiveis), juncao),
+            (juncao, concluir),
         ],
     )
