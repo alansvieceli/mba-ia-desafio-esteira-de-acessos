@@ -91,13 +91,15 @@ async def registrar_resposta(ctx: Context, node_input):
 
 
 async def pronto(node_input):
-    """Ponto de entrega dos pedidos que não são admissão (o desligamento liga aqui)."""
+    """Ponto de entrega dos pedidos sem rota própria."""
     return node_input
 
 
 async def calcular(ctx: Context):
     """Acessos da política (código), divididos em comuns e sensíveis; e-mail pelo nome."""
     p = ctx.state["pedido"]
+    if p["tipo"] == "desligamento":
+        return Event(route="desligamento", state={"email": p["colaborador"]["email"]})
     if p["tipo"] != "admissao":
         return Event(route="outro", output=p)
     comuns, sens = politica.separar_sensiveis(politica.acessos(p["time"], p["nivel"]))
@@ -111,6 +113,19 @@ def _ramo(sistema):
 
     criar.__name__ = f"criar_{sistema}"
     return criar
+
+
+def _revoga(sistema):
+    async def revogar(ctx: Context):
+        await sistemas.revogar(ctx.session.id, sistema, ctx.state["email"])
+        return [sistema]
+
+    revogar.__name__ = f"revogar_{sistema}"
+    return revogar
+
+
+async def concluir_desligamento(ctx: Context, node_input):
+    return {"situacao": "concluido", "revogados": [i for itens in node_input.values() for i in itens]}
 
 
 async def aprovacao(ctx: Context):
@@ -152,15 +167,19 @@ def criar_workflow(modelo=None):
     extrair = criar_agente(modelo)
     ramos = tuple(_ramo(x) for x in ("email", "github", "chat", "nuvem")) + (aprovacao,)
     juncao = JoinNode(name="juncao")
+    revogam = tuple(_revoga(x) for x in ("email", "github", "chat", "nuvem"))
+    juncao_desl = JoinNode(name="juncao_desligamento")
     return Workflow(
         name="esteira",
         edges=[
             (START, entrada, extrair, conferir),
             (conferir, {"ok": calcular, "faltou": perguntar_rh, "repetir": extrair}),
             (perguntar_rh, registrar_resposta, extrair),
-            (calcular, {"outro": pronto, "admissao": ramos}),
+            (calcular, {"outro": pronto, "admissao": ramos, "desligamento": revogam}),
             (aprovacao, sensiveis),
             ((*ramos[:4], sensiveis), juncao),
             (juncao, concluir),
+            (revogam, juncao_desl),
+            (juncao_desl, concluir_desligamento),
         ],
     )
