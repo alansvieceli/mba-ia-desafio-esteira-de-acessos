@@ -1,0 +1,107 @@
+"""Workflow: extrair -> conferir (código + MCP) -> perguntar ao RH até o pedido ficar completo."""
+import uuid
+
+from google.adk.agents.context import Context
+from google.adk.events.event import Event
+from google.adk.events.request_input import RequestInput
+from google.adk.workflow import START, Workflow
+
+from esteira import diretorio, politica, trilha
+from esteira.agente import criar_agente
+
+_CAMPOS = ("tipo", "pessoa", "time", "cargo", "nivel")
+
+
+def _texto(entrada):
+    partes = getattr(entrada, "parts", None)
+    return "".join(p.text or "" for p in partes) if partes else str(entrada)
+
+
+async def entrada(ctx: Context, node_input):
+    """Guarda o texto original e o catálogo do diretório (lido pelo MCP) para a instrução do agente."""
+    catalogo = {**await diretorio.listar_times(), **await diretorio.listar_cargos()}
+    return Event(state={"texto": _texto(node_input), "catalogo": catalogo, "historico": [], "vazias": 0})
+
+
+async def conferir(ctx: Context):
+    s, pid = ctx.state, ctx.session.id
+    ext = s.get("extracao")
+    ext = ext if isinstance(ext, dict) else {}
+    if not any(ext.get(c) for c in _CAMPOS):
+        # saída vazia do modelo: repete 1 vez, depois pergunta ao RH
+        if s["vazias"] < 1:
+            return Event(route="repetir", state={"vazias": s["vazias"] + 1})
+        return Event(route="faltou", state={"falta": "Não consegui entender o pedido. Informe o tipo (admissão ou desligamento), a pessoa e os dados dela."})
+    trilha.registrar(pid, "pedido_extraido", ext)
+    cat, falta, consultas, gestor = s["catalogo"], [], {}, None
+    pedido = {"tipo": ext.get("tipo"), "pessoa": ext.get("pessoa")}
+    if not pedido["tipo"]:
+        falta.append("o tipo do pedido (admissão ou desligamento)")
+    if not pedido["pessoa"]:
+        falta.append("o nome da pessoa")
+    if pedido["tipo"] == "desligamento" and pedido["pessoa"]:
+        col = consultas["colaborador"] = await diretorio.consultar_colaborador(pedido["pessoa"])
+        if not col.get("encontrado"):
+            falta.append(f"{pedido['pessoa']} não está no diretório; qual é o nome completo ou e-mail")
+        else:
+            pedido["colaborador"] = col
+    elif pedido["tipo"] == "admissao":
+        pedido.update(time=None, cargo=None, nivel=None)
+        if not ext.get("time"):
+            falta.append(f"o time de {pedido['pessoa'] or 'a pessoa'}")
+        else:
+            t = consultas["time"] = await diretorio.consultar_time(ext["time"])
+            if not t.get("encontrado"):
+                falta.append(f"o time '{ext['time']}' não existe no diretório; times: " + ", ".join(x["nome"] for x in cat["times"]))
+            else:
+                pedido["time"], gestor = t["id"], t["gestor"]
+        if ext.get("cargo") not in [c["id"] for c in cat["cargos"]]:
+            falta.append("o cargo; opções: " + ", ".join(c["nome"] for c in cat["cargos"]))
+        else:
+            pedido["cargo"] = ext["cargo"]
+        if ext.get("nivel") not in cat["niveis"]:
+            falta.append("o nível; opções: " + ", ".join(cat["niveis"]))
+        else:
+            pedido["nivel"] = ext["nivel"]
+        if pedido["time"] and pedido["nivel"]:
+            try:
+                politica.acessos(pedido["time"], pedido["nivel"])  # time/nível sem política: pergunta, não quebra
+            except KeyError:
+                falta.append(f"time '{pedido['time']}' ou nível '{pedido['nivel']}' sem política de acessos")
+                pedido["time"] = pedido["nivel"] = None
+        if gestor and pedido["time"]:
+            pedido["gestor"] = gestor
+    trilha.registrar(pid, "diretorio", consultas)
+    if falta:
+        return Event(route="faltou", state={"falta": "Faltou ou está inválido: " + "; ".join(falta) + "."})
+    return Event(route="ok", state={"pedido": pedido}, output=pedido)
+
+
+async def perguntar_rh(ctx: Context):
+    msg = ctx.state["falta"]
+    trilha.registrar(ctx.session.id, "pergunta_rh", {"mensagem": msg})
+    return RequestInput(message=msg, interrupt_id=f"dado-faltante-{uuid.uuid4().hex[:8]}")
+
+
+async def registrar_resposta(ctx: Context, node_input):
+    resposta = node_input.get("texto", "") if isinstance(node_input, dict) else str(node_input)
+    trilha.registrar(ctx.session.id, "resposta_rh", {"texto": resposta})
+    hist = [*ctx.state["historico"], {"pergunta": ctx.state["falta"], "resposta": resposta}]
+    return Event(state={"historico": hist, "vazias": 0})
+
+
+async def pronto(node_input):
+    """Ponto de entrega do pedido conferido; a admissão e o desligamento ligam aqui."""
+    return node_input
+
+
+def criar_workflow(modelo=None):
+    extrair = criar_agente(modelo)
+    return Workflow(
+        name="esteira",
+        edges=[
+            (START, entrada, extrair, conferir),
+            (conferir, {"ok": pronto, "faltou": perguntar_rh, "repetir": extrair}),
+            (perguntar_rh, registrar_resposta, extrair),
+        ],
+    )
