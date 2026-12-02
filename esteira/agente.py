@@ -7,9 +7,10 @@ from google.adk.models import Gemini
 from google.genai import types
 from pydantic import BaseModel
 
-# Teto de 4 tentativas para 429/5xx, com backoff, para não estourar o tempo do avaliador.
+# Teto para não estourar o tempo do avaliador: 3 tentativas para 429/5xx, backoff até 8 s e 25 s por tentativa
+# (pior caso por chamada: 3 x 25 + 2 + 4 = 81 s).
 RETRY = types.HttpRetryOptions(
-    attempts=4, initial_delay=2, max_delay=15, exp_base=2, http_status_codes=[429, 500, 503, 504]
+    attempts=3, initial_delay=2, max_delay=8, exp_base=2, http_status_codes=[429, 500, 503, 504]
 )
 
 
@@ -53,4 +54,5 @@ def criar_agente(modelo=None):
         instruction=_instrucao,
         output_schema=Pedido,
         output_key="extracao",
+        generate_content_config=types.GenerateContentConfig(http_options=types.HttpOptions(timeout=25_000)),
     )

@@ -63,6 +63,8 @@ async def executar(pedido_id, mensagem):
         if saida:
             acessos["criados"] = saida.get("criados", [])
             acessos["revogados"] = saida.get("revogados", [])
+        if not pendencia and not saida:
+            raise RuntimeError("workflow terminou sem saída nem pendência")
         situacao = "aguardando_resposta" if pendencia else "concluido"
     except Exception:
         trilha.registrar(pedido_id, "falha", {"erro": traceback.format_exc(limit=-3)})
@@ -74,11 +76,46 @@ async def executar(pedido_id, mensagem):
     return objeto
 
 
+def _vazio(pedido_id):
+    """Objeto gravado ao abrir o pedido: se o processo cair no meio, GET e trilha respondem."""
+    return {"pedido_id": pedido_id, "situacao": "falhou", "pendencia": None,
+            "pedido": {c: None for c in _CAMPOS}, "acessos": {"criados": [], "revogados": []}}
+
+
 @app.post("/pedidos", status_code=201)
 async def abrir(corpo: NovoPedido):
     pedido_id = uuid.uuid4().hex
+    trilha.salvar_pedido(pedido_id, _vazio(pedido_id))
     trilha.registrar(pedido_id, "pedido_recebido", {"texto": corpo.texto})
     return await executar(pedido_id, types.Content(role="user", parts=[types.Part(text=corpo.texto)]))
+
+
+class Resposta(BaseModel):
+    pendencia_id: str
+    resposta: dict
+
+
+@app.post("/pedidos/{pedido_id}/respostas")
+async def responder(pedido_id: str, corpo: Resposta):
+    atual = trilha.ler_pedido(pedido_id)
+    if atual is None:
+        return _nao_existe()
+    objeto, pendente = atual
+    if pendente is None or corpo.pendencia_id != pendente:
+        return JSONResponse({"erro": "não existe pendência com esse id nesse pedido"}, status_code=409)
+    r = corpo.resposta
+    if objeto["pendencia"]["tipo"] == "aprovacao":
+        resposta = {"aprovado": r.get("aprovado")}
+        valida, formato = isinstance(resposta["aprovado"], bool), '{"aprovado": true|false}'
+    else:
+        resposta = {"texto": r.get("texto")}
+        valida, formato = isinstance(resposta["texto"], str) and resposta["texto"].strip() != "", '{"texto": "..."}'
+    if not valida:
+        return JSONResponse({"erro": "resposta inválida; esperado " + formato}, status_code=422)
+    trilha.salvar_pedido(pedido_id, objeto, None)  # zera a pendência antes de retomar: reenvio vira 409
+    msg = types.Content(role="user", parts=[types.Part(function_response=types.FunctionResponse(
+        id=corpo.pendencia_id, name="adk_request_input", response=resposta))])
+    return await executar(pedido_id, msg)
 
 
 @app.get("/pedidos/{pedido_id}")
