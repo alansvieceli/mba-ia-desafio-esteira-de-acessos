@@ -32,7 +32,7 @@ Cada peça e o motivo da escolha:
 - `sensiveis`: depois da resposta do gestor, cria os acessos sensíveis se `aprovado` for `true`; se for `false`, não cria nada e o pedido termina com os demais.
 - `juncao` e `concluir`: esperam os cinco ramos e montam o resultado da admissão.
 - `revogar_email`, `revogar_github`, `revogar_chat`, `revogar_nuvem`: ramos paralelos do desligamento, cada um filtrando pelo e-mail da pessoa. `juncao_desligamento` e `concluir_desligamento` fecham o fluxo.
-- `pronto`: destino dos pedidos de tipo diferente dos dois conhecidos (a API devolve o pedido já tratado).
+- `pronto`: destino dos pedidos de tipo diferente dos dois conhecidos (ponto de entrega sem rota própria; não alcançável com o schema atual).
 
 Fora do grafo: `esteira/api.py` (FastAPI), `esteira/trilha.py` (trilha e pedidos em SQLite, `var/esteira.db`, junto com as sessões do ADK), `esteira/sistemas.py` (cliente HTTP dos sistemas) e `esteira/diretorio.py` (cliente MCP).
 
@@ -73,7 +73,7 @@ Arquivo `esteira/sistemas.py`, função `revogar`, e `esteira/politica.py`, fun�
 
 - 409 para resposta a uma pendência que não está aberta (id antigo, ou reenvio).
 - 422 para resposta fora do formato; 404 para pedido inexistente.
-- `falhou` só para erro irrecuperável (por exemplo, LLM indisponível depois de todas as tentativas); falha de sistema simulado é repetida.
+- `falhou` só para erro irrecuperável (por exemplo, LLM indisponível depois de todas as tentativas, ou sistema que continua falhando após as 10 tentativas); falha de sistema simulado é repetida.
 - Resposta inválida a um `dado_faltante` gera nova pendência com novo `id`.
 
 ### Limitações e contornos do ADK
