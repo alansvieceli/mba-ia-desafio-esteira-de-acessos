@@ -1,4 +1,5 @@
 """Workflow: extrair -> conferir (código + MCP) -> perguntar ao RH até o pedido ficar completo."""
+import time
 import uuid
 
 from google.adk.agents.context import Context
@@ -20,7 +21,7 @@ def _texto(entrada):
 async def entrada(ctx: Context, node_input):
     """Guarda o texto original e o catálogo do diretório (lido pelo MCP) para a instrução do agente."""
     catalogo = {**await diretorio.listar_times(), **await diretorio.listar_cargos()}
-    return Event(state={"texto": _texto(node_input), "catalogo": catalogo, "historico": [], "vazias": 0})
+    return Event(state={"texto": _texto(node_input), "catalogo": catalogo, "historico": [], "vazias": 0, "inicio_extracao": time.time()})
 
 
 async def conferir(ctx: Context):
@@ -28,9 +29,11 @@ async def conferir(ctx: Context):
     ext = s.get("extracao")
     ext = ext if isinstance(ext, dict) else {}
     if not any(ext.get(c) for c in _CAMPOS):
-        # saída vazia do modelo: repete 1 vez, depois pergunta ao RH
-        if s["vazias"] < 1:
-            return Event(route="repetir", state={"vazias": s["vazias"] + 1})
+        # saída vazia ou fora do formato: repete até 2 vezes, só nos primeiros 30 s da extração; depois pergunta ao RH
+        if s["vazias"] < 2 and time.time() - s["inicio_extracao"] <= 30:
+            n, invalida = s["vazias"] + 1, s.get("saida_invalida")
+            trilha.registrar(pid, "extracao_repetida", {"tentativa": n, "motivo": "formato_invalido" if invalida else "vazia", "trecho": invalida})
+            return Event(route="repetir", state={"vazias": n})
         return Event(route="faltou", state={"falta": "Não consegui entender o pedido. Informe o tipo (admissão ou desligamento), a pessoa e os dados dela."})
     trilha.registrar(pid, "pedido_extraido", ext)
     cat, falta, consultas, gestor = s["catalogo"], [], {}, None
@@ -87,7 +90,7 @@ async def registrar_resposta(ctx: Context, node_input):
     resposta = node_input.get("texto", "") if isinstance(node_input, dict) else str(node_input)
     trilha.registrar(ctx.session.id, "resposta_rh", {"texto": resposta})
     hist = [*ctx.state["historico"], {"pergunta": ctx.state["falta"], "resposta": resposta}]
-    return Event(state={"historico": hist, "vazias": 0})
+    return Event(state={"historico": hist, "vazias": 0, "inicio_extracao": time.time()})
 
 
 async def pronto(node_input):
