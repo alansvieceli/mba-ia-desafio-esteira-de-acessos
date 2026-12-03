@@ -1,4 +1,5 @@
 """Agente que lê o pedido em texto livre e devolve só dados estruturados (sem acesso, sem ferramentas)."""
+import logging
 import os
 from typing import Literal, Optional
 
@@ -7,11 +8,16 @@ from google.adk.models import Gemini
 from google.genai import types
 from pydantic import BaseModel
 
-# Teto para não estourar o tempo do avaliador: 6 tentativas para 429/5xx, backoff 2+4+8+10+10 = 34 s e 18 s por
-# tentativa (pior caso por chamada: 6 x 18 + 34 = 142 s, dentro do teto de 160 s).
+# Teto de ~300 s por chamada: 10 tentativas para 429/5xx, espera 2+4+8+15x6 = 104 s (jitter do genai <= 1 s por
+# espera, ~107 s) e 18 s por tentativa (pior caso: 10 x 18 + 107 = 287 s, dentro de 293 s <= 300 s).
 RETRY = types.HttpRetryOptions(
-    attempts=6, initial_delay=2, max_delay=10, exp_base=2, http_status_codes=[429, 500, 503, 504]
+    attempts=10, initial_delay=2, max_delay=15, exp_base=2, http_status_codes=[429, 500, 503, 504]
 )
+# O genai loga cada retentativa neste logger (sem handler por padrão): manda para o stderr da API.
+_log = logging.getLogger("google_genai._api_client")
+_log.setLevel(logging.INFO)
+if not _log.handlers:
+    _log.addHandler(logging.StreamHandler())
 
 
 class Pedido(BaseModel):
